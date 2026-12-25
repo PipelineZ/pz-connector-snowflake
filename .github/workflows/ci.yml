@@ -51,7 +51,7 @@ jobs:
           # standalone does.
           dotnet restore src/Pz.Connector.Snowflake -r linux-x64
           dotnet publish src/Pz.Connector.Snowflake -c Release -r linux-x64 --no-restore
-          dotnet pack src/Pz.Connector.Snowflake -c Release -o packages
+          dotnet pack src/Pz.Connector.Snowflake -c Release -p:PzRuntimeIdentifiers=linux-x64 -o packages
           ls packages
           VERSION="$(ls packages/Pz.Connector.Snowflake.*.nupkg | sed -E 's|.*/Pz\.Connector\.Snowflake\.(.*)\.nupkg|\1|')"
           echo "PKG_VERSION=${VERSION}" >> "$GITHUB_ENV"
