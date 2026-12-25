@@ -109,25 +109,68 @@ public class SfDdlTests
         Assert.Contains("(select $1, $2, $3 from @\"S\".\"pz_stage_ab12cd34\")", sql);
     }
 
-    [Fact]
-    public async Task EnsureTarget_rejects_evolve_without_touching_the_connection()
+    private sealed class FakeIo(Dictionary<string, string> existing) : SfDdl.ITargetIo
     {
-        // The evolve rejection is the very first thing EnsureTargetAsync does, before any query --
-        // an unopened connection is enough to prove no network round-trip happens on this path.
-        await using var connection = new SnowflakeDbConnection { ConnectionString = "account=a" };
-        var ex = await Assert.ThrowsAsync<PzConnectorException>(async () =>
-            await SfDdl.EnsureTargetAsync(connection, "evolve", "S", "T", TwoColSchema(), "sf.S.T", CancellationToken.None));
-        Assert.False(ex.IsTransient);
-        Assert.Contains("evolve", ex.Message);
-        Assert.Contains("fail_on_change", ex.Message);
+        public List<string> Executed { get; } = [];
+
+        public Task<string> ScalarAsync(string sql, CancellationToken ct) => Task.FromResult("DB");
+
+        public Task<Dictionary<string, string>> ColumnsAsync(string sql, CancellationToken ct) => Task.FromResult(existing);
+
+        public Task ExecuteAsync(string sql, CancellationToken ct)
+        {
+            Executed.Add(sql);
+            return Task.CompletedTask;
+        }
+    }
+
+    private static Task Ensure(FakeIo io, string policy, params string[] keys) =>
+        SfDdl.EnsureTargetAsync(io, policy, "S", "T", TwoColSchema(), keys, "sf.S.T",
+            SnowflakeConnector.Unobserved, CancellationToken.None);
+
+    [Theory]
+    [InlineData("evolve")]
+    [InlineData("EVOLVE")]
+    public async Task Evolve_adds_only_the_missing_columns(string policy)
+    {
+        var io = new FakeIo(new() { ["id"] = "NUMBER(38,0)", ["legacy"] = "TEXT" });
+        await Ensure(io, policy, "id");
+        Assert.Equal(["alter table \"S\".\"T\" add column if not exists \"name\" VARCHAR"], io.Executed);
     }
 
     [Fact]
-    public async Task EnsureTarget_rejects_evolve_case_insensitively()
+    public async Task Evolve_creates_a_missing_target()
     {
-        await using var connection = new SnowflakeDbConnection { ConnectionString = "account=a" };
-        var ex = await Assert.ThrowsAsync<PzConnectorException>(async () =>
-            await SfDdl.EnsureTargetAsync(connection, "EVOLVE", "S", "T", TwoColSchema(), "sf.S.T", CancellationToken.None));
+        var io = new FakeIo([]);
+        await Ensure(io, "evolve");
+        Assert.StartsWith("create table if not exists", Assert.Single(io.Executed));
+    }
+
+    [Fact]
+    public async Task Evolve_refuses_a_type_change_and_then_adds_nothing()
+    {
+        var io = new FakeIo(new() { ["id"] = "TEXT" });
+        var ex = await Assert.ThrowsAsync<PzConnectorException>(() => Ensure(io, "evolve"));
         Assert.False(ex.IsTransient);
+        Assert.Contains("'id'", ex.Message);
+        Assert.Empty(io.Executed);
+    }
+
+    [Fact]
+    public async Task Evolve_refuses_to_add_a_merge_key()
+    {
+        var io = new FakeIo(new() { ["id"] = "NUMBER(38,0)" });
+        var ex = await Assert.ThrowsAsync<PzConnectorException>(() => Ensure(io, "evolve", "name"));
+        Assert.Contains("'name' is missing", ex.Message);
+        Assert.Empty(io.Executed);
+    }
+
+    [Fact]
+    public async Task Fail_on_change_refuses_a_missing_column_and_names_evolve()
+    {
+        var io = new FakeIo(new() { ["id"] = "NUMBER(38,0)" });
+        var ex = await Assert.ThrowsAsync<PzConnectorException>(() => Ensure(io, "fail_on_change"));
+        Assert.Contains("'evolve' adds missing columns", ex.Message);
+        Assert.Empty(io.Executed);
     }
 }

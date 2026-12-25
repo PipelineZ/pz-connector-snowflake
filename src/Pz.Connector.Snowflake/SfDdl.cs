@@ -129,19 +129,23 @@ internal static class SfDdl
     }
 
     /// <summary>Ensures the target exists before the sink's one commit statement ever touches it.
-    /// <c>evolve</c> is rejected outright -- this sink has no ALTER/drift-repair machinery, so
-    /// pretending to support it would silently skip real schema evolution. Every other policy (the
+    /// Every policy (the
     /// default <c>fail_on_change</c> included) probes <c>information_schema.columns</c>,
     /// database-qualified because the sink's connection string sets no default schema (only a
     /// default database, via <c>db=</c>) -- an unqualified <c>information_schema.columns</c> query
     /// would depend on session state this sink never establishes. Missing -> create it. Present ->
     /// compare every declared column's name and canonical type against what Snowflake actually
     /// reports, aggregating every mismatch into one error (never failing on the first), mirroring
-    /// <c>MsDdl.EnsureTargetAsync</c>'s shape.</summary>
+    /// <c>MsDdl.EnsureTargetAsync</c>'s shape. <c>evolve</c> adds the columns the target lacks instead of
+    /// reporting them, one <c>alter table</c> each, and only once nothing else is wrong. It never changes a
+    /// type and never adds a merge key: existing rows would all hold a null key, so the merge would match
+    /// none of them and insert every row again. DDL auto-commits in Snowflake, so a load that fails later
+    /// leaves the new, empty columns behind.</summary>
     public static Task EnsureTargetAsync(
         SnowflakeDbConnection connection, string schemaPolicy, string schema, string table,
-        Schema arrowSchema, string outputName, CancellationToken ct, RemoteCalls? remote = null) =>
-        EnsureTargetAsync(new ConnectionTargetIo(connection), schemaPolicy, schema, table, arrowSchema, outputName,
+        Schema arrowSchema, IReadOnlyList<string> keys, string outputName, CancellationToken ct,
+        RemoteCalls? remote = null) =>
+        EnsureTargetAsync(new ConnectionTargetIo(connection), schemaPolicy, schema, table, arrowSchema, keys, outputName,
             remote ?? SnowflakeConnector.Unobserved, ct);
 
     /// <summary>The statements EnsureTargetAsync issues, behind a seam so the commit path's
@@ -157,15 +161,9 @@ internal static class SfDdl
 
     internal static async Task EnsureTargetAsync(
         ITargetIo io, string schemaPolicy, string schema, string table,
-        Schema arrowSchema, string outputName, RemoteCalls remote, CancellationToken ct)
+        Schema arrowSchema, IReadOnlyList<string> keys, string outputName, RemoteCalls remote, CancellationToken ct)
     {
-        if (string.Equals(schemaPolicy, "evolve", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new PzConnectorException(
-                $"output '{outputName}': schema_policy 'evolve' is not supported by the snowflake sink -- " +
-                "hint: use 'fail_on_change' (the default) and align the target schema by hand",
-                isTransient: false);
-        }
+        var evolve = string.Equals(schemaPolicy, "evolve", StringComparison.OrdinalIgnoreCase);
 
         // Each of these is a real remote statement, so each is counted.
         var database = await SfStatement.RunAsync(
@@ -180,11 +178,18 @@ internal static class SfDdl
         }
 
         var errors = new List<string>();
+        var added = new List<Field>();
         foreach (var field in arrowSchema.FieldsList)
         {
             var expected = SfTypeMap.ToInformationSchemaDisplay(field.DataType);
             if (!existing.TryGetValue(field.Name, out var actual))
             {
+                if (evolve && !keys.Contains(field.Name, StringComparer.Ordinal))
+                {
+                    added.Add(field);
+                    continue;
+                }
+
                 errors.Add($"target column '{field.Name}' is missing from {schema}.{table} (expected '{expected}')");
                 continue;
             }
@@ -198,12 +203,24 @@ internal static class SfDdl
         if (errors.Count > 0)
         {
             throw new PzConnectorException(
-                $"output '{outputName}': {string.Join("; ", errors)} -- hint: schema_policy is " +
-                "'fail_on_change' (the default); align the target table by hand, or drop it and let the " +
-                "sink recreate it",
+                $"output '{outputName}': {string.Join("; ", errors)} -- hint: " + (evolve
+                    ? "schema_policy 'evolve' only adds columns that are not merge keys; "
+                    : "schema_policy is 'fail_on_change' (the default), 'evolve' adds missing columns; ") +
+                "align the target table by hand, or drop it and let the sink recreate it",
                 isTransient: false);
         }
+
+        foreach (var field in added)
+        {
+            await SfStatement.RunAsync(
+                remote, () => io.ExecuteAsync(BuildAddColumnSql(schema, table, field), ct)).ConfigureAwait(false);
+        }
     }
+
+    /// <summary><c>if not exists</c>: two outputs evolving the same table may both see the column missing.</summary>
+    public static string BuildAddColumnSql(string schema, string table, Field field) =>
+        $"alter table {Quote(schema)}.{Quote(table)} add column if not exists " +
+        $"{Quote(field.Name)} {SfTypeMap.ToSnowflakeDdl(field.DataType)}";
 
     /// <summary>Reads existing columns as CANONICAL <c>information_schema</c> spellings -- directly
     /// comparable to <see cref="SfTypeMap.ToInformationSchemaDisplay"/>'s output. <c>table_schema</c>

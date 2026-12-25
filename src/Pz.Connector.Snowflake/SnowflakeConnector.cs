@@ -31,7 +31,25 @@ public sealed class SnowflakeConnector(RemoteCalls remote) : ISourceConnector, I
         ConnectorCapabilities.ReportsStats | ConnectorCapabilities.NestedTypes;
 
     public string ConnectionConfigSchema =>
-        """{ "type": "object", "required": ["account","user","private_key_path","database","warehouse"], "properties": { "account": { "type": "string" }, "user": { "type": "string" }, "private_key_path": { "type": "string" }, "private_key_passphrase": { "type": "string", "writeOnly": true }, "database": { "type": "string" }, "warehouse": { "type": "string" }, "role": { "type": "string" }, "base_dir": { "type": "string" } }, "additionalProperties": false }""";
+        """
+        { "type": "object", "required": ["account", "database", "warehouse"], "properties": {
+            "account": { "type": "string" },
+            "database": { "type": "string" },
+            "warehouse": { "type": "string" },
+            "role": { "type": "string" },
+            "user": { "type": "string" },
+            "auth": { "type": "string", "enum": ["key_pair", "access_token", "oauth", "oauth_client_credentials"] },
+            "private_key_path": { "type": "string" },
+            "private_key": { "type": "string", "writeOnly": true },
+            "private_key_passphrase": { "type": "string", "writeOnly": true },
+            "token": { "type": "string", "writeOnly": true },
+            "oauth_client_id": { "type": "string" },
+            "oauth_client_secret": { "type": "string", "writeOnly": true },
+            "oauth_token_url": { "type": "string" },
+            "oauth_scope": { "type": "string" },
+            "base_dir": { "type": "string" } },
+          "additionalProperties": false }
+        """;
 
     // "columns" is not read by SnowflakeSource today (its schema is always resolved from the
     // driver's own reported metadata via SfTypeMap, never a declared contract), but the
@@ -44,7 +62,9 @@ public sealed class SnowflakeConnector(RemoteCalls remote) : ISourceConnector, I
         """{ "type": "object", "properties": { "query": { "type": "string" }, "columns": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } } }, "additionalProperties": false }""";
 
     public ValueTask<ValidationResult> ValidateAsync(ConnectorConfig config, CancellationToken ct) =>
-        new(ValidationResult.Success);
+        new(SfAuth.Validate(config) is { Count: > 0 } errors
+            ? ValidationResult.Failed([.. errors])
+            : ValidationResult.Success);
 
     public async ValueTask<ConnectionCheck> CheckConnectionAsync(ConnectorConfig config, CancellationToken ct)
     {
@@ -75,24 +95,26 @@ public sealed class SnowflakeConnector(RemoteCalls remote) : ISourceConnector, I
     /// <see cref="SnowflakeDbConnectionStringBuilder"/> (a plain <see cref="System.Data.Common.DbConnectionStringBuilder"/>
     /// subclass) rather than hand-rolled <c>key=value;</c> concatenation -- a value containing a
     /// <c>;</c> (a passphrase, for instance) would otherwise silently truncate and spawn a spurious
-    /// property. Key-pair (JWT) auth only. Public (not internal) so CheckConnectionAsync's convention
+    /// property. The credential comes from <see cref="SfAuth"/>. Public (not internal) so CheckConnectionAsync's convention
     /// and Tasks 6-7's OpenAsync implementations share one credential-resolution path.</summary>
     public static string BuildConnectionString(ConnectorConfig config)
     {
         string Require(string key) => config.GetString(key) ??
             throw new PzConnectorException($"snowflake connection requires '{key}'", isTransient: false);
 
+        if (SfAuth.Validate(config) is { Count: > 0 } errors)
+        {
+            throw new PzConnectorException(string.Join("; ", errors), isTransient: false);
+        }
+
         var builder = new SnowflakeDbConnectionStringBuilder
         {
             ["account"] = Require("account"),
-            ["user"] = Require("user"),
-            ["authenticator"] = "snowflake_jwt",
-            ["private_key_file"] = ResolvePrivateKeyPath(config),
             ["db"] = Require("database"),
             ["warehouse"] = Require("warehouse"),
             ["application"] = "pz",
         };
-        if (config.GetString("private_key_passphrase") is { } pwd) { builder["private_key_pwd"] = pwd; }
+        SfAuth.Apply(config, builder);
         if (config.GetString("role") is { } role) { builder["role"] = role; }
         return builder.ConnectionString;
     }
