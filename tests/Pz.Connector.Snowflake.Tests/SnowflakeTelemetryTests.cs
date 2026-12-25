@@ -109,7 +109,7 @@ public class SnowflakeTelemetryTests
         using (ConnectorStats.Use(acc))
         {
             await SfDdl.EnsureTargetAsync(
-                new FakeTargetIo(existing), "fail_on_change", "PUBLIC", "T", OneCol, "sf.PUBLIC.T", Remote(), CancellationToken.None);
+                new FakeTargetIo(existing), "fail_on_change", "PUBLIC", "T", OneCol, [], "sf.PUBLIC.T", Remote(), CancellationToken.None);
         }
 
         var stats = acc.Snapshot();

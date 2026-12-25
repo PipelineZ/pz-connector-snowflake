@@ -5,8 +5,8 @@ shipped as the NuGet package
 [`Pz.Connector.Snowflake`](https://www.nuget.org/packages/Pz.Connector.Snowflake). It runs entirely
 on the [universal Arrow-stream data-plane tier](https://pipelinez.dev/concepts/data-plane/) — a
 typed, boxing-free reader on the source side (`SnowflakeArrowReader`) and a spool→PUT→COPY load on
-the sink side — via [`Snowflake.Data`](https://www.nuget.org/packages/Snowflake.Data). Key-pair
-(JWT) authentication only; there is no password-auth surface.
+the sink side — via [`Snowflake.Data`](https://www.nuget.org/packages/Snowflake.Data). Signs in
+with a key pair, an access token or OAuth; there is no password-auth surface.
 
 Source: `src/Pz.Connector.Snowflake/`. Contract test suite:
 [`tests/Pz.Connector.Snowflake.Tests`](tests/Pz.Connector.Snowflake.Tests) — env-gated live
@@ -65,23 +65,39 @@ and `ApplyDeletes` (no cdc support), `CheckpointableReads`/`CheckpointableWrites
 wh:
   connector: snowflake
   account: myorg-myaccount              # required
-  user: pz_svc                          # required
-  private_key_path: secrets/rsa_key.p8  # required; relative paths resolve against the project directory
   database: analytics                   # required
   warehouse: compute_wh                 # required
-  private_key_passphrase: ...           # optional, if the key is encrypted
   role: transformer                     # optional
+  user: pz_svc
+  private_key_path: secrets/rsa_key.p8  # relative paths resolve against the project directory
 ```
 
-`account`/`user`/`private_key_path`/`database`/`warehouse` are the required keys
-(`ConnectionConfigSchema` rejects anything else — `additionalProperties: false`). A relative
-`private_key_path` is anchored on the project directory: the package manifest declares a
-project-directory anchor, so pz passes the project directory to the connector as `base_dir` and the
-connector resolves the key path against it rather than against the working directory of a process
-you never launched. An absolute path is used as written. There is no
-`password` key: `SnowflakeConnector.BuildConnectionString` always sets
-`authenticator=snowflake_jwt` and points the driver at the private key file — key-pair auth is the
-only supported credential shape. `application=pz` is always stamped.
+`auth` picks how the connection signs in, and only that shape's keys may be set:
+
+| `auth` | keys | |
+|---|---|---|
+| `key_pair` (default) | `user`, and exactly one of `private_key_path` or `private_key`; `private_key_passphrase` if the key is encrypted | `private_key` is the PEM text itself, for a host that has the key in a variable and no file |
+| `access_token` | `user`, `token` | a [programmatic access token](https://docs.snowflake.com/en/user-guide/programmatic-access-tokens) |
+| `oauth` | `token`; `user` optional | an OAuth access token you already have; pz does not refresh it, so it must outlive the run |
+| `oauth_client_credentials` | `oauth_client_id`, `oauth_client_secret`, `oauth_token_url` (https), and `oauth_scope` or `role`; `user` optional | the driver fetches the token from your identity provider |
+
+```yaml
+wh:
+  connector: snowflake
+  account: myorg-myaccount
+  database: analytics
+  warehouse: compute_wh
+  auth: access_token
+  user: pz_svc
+  token: ${SNOWFLAKE_TOKEN}
+```
+
+A missing key, or a key from another shape, is a validation error naming it. There is no `password`
+key. A relative `private_key_path` is
+anchored on the project directory: the package manifest declares a project-directory anchor, so pz
+passes the project directory to the connector as `base_dir` and the connector resolves the key path
+against it rather than against the working directory of a process you never launched. An absolute path
+is used as written. `application=pz` is always stamped.
 
 See [Secure connection config](https://pipelinez.dev/how-to/secure-connection-config/) for keeping
 credentials (and the private key path) out of `connections.yml` (env var interpolation, secret
@@ -205,10 +221,12 @@ write schema that already has one is a named, non-transient error before any con
   and canonical type is compared against `information_schema.columns` (database-qualified — the
   connection string sets a default database but no default schema), aggregating every mismatch into
   one error rather than failing on the first. A missing target is created instead.
-- **`evolve`** is rejected outright — a named, non-transient error before any connection opens. This
-  sink has no `ALTER`/drift-repair machinery, so pretending to support it would silently skip real
-  schema evolution; the fix is to align the target table by hand, or drop it and let the sink
-  recreate it.
+- **`evolve`**: the same comparison, but a column the target lacks is added (`alter table ... add
+  column if not exists`, nullable, existing rows read null) instead of refused. It never changes a
+  column's type, never drops a column, and refuses a missing merge key: every existing row would hold a
+  null key, so the merge would insert them all again. If anything else is wrong, nothing is added.
+  Snowflake commits DDL on its own, so a load that fails afterwards leaves the new, empty columns in
+  place; the next run finds them and carries on.
 
 Every string column writes as unsized `VARCHAR` and every numeric/temporal column writes with the
 `TIMESTAMP_NTZ(6)`/`NUMBER(p,s)` shape `SfTypeMap.ToSnowflakeDdl` derives from the Arrow type — there
@@ -265,9 +283,9 @@ engine's retry policy decide whether to retry — the connector never retries in
   permanent.
 
 A handful of shapes are checked before any connection opens and always classify as non-transient (a
-validation problem, not a database hiccup): a missing required connection key, an unsupported write
+validation problem, not a database hiccup): a missing or misplaced connection key, an unsupported write
 mode, a merge write schema missing a declared key column or carrying the reserved `_pz_seq` name, a
-malformed entity name (not `SCHEMA.TABLE` or `TABLE`), `schema_policy: evolve`.
+malformed entity name (not `SCHEMA.TABLE` or `TABLE`).
 
 ## Platform notes
 
@@ -284,7 +302,8 @@ malformed entity name (not `SCHEMA.TABLE` or `TABLE`), `schema_policy: evolve`.
 ```
 src/Pz.Connector.Snowflake/
 ├── Program.cs                 # PzConnectorHost.RunAsync: serves the connector over PCP, prints the manifest
-├── SnowflakeConnector.cs      # IConnector/ISourceConnector/ISinkConnector, JWT connection string, manifest identity
+├── SnowflakeConnector.cs      # IConnector/ISourceConnector/ISinkConnector, connection string, manifest identity
+├── SfAuth.cs                  # the auth: shapes, their keys, and the driver properties they become
 ├── SnowflakeSource.cs         # ISource: SELECT generation, schema probe, single-partition read
 ├── SnowflakeArrowReader.cs    # typed, boxing-free DbDataReader → Arrow RecordBatch reader
 ├── SnowflakeSink.cs           # ISink: spool → PUT → COPY → one commit statement, per write mode
